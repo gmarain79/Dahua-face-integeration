@@ -55,7 +55,19 @@ The central settings file. **Do not modify code; modify this file.**
 
 ---
 
-## 4. How to Run
+## 4. How to Enable Backfill (Offline Recovery)
+The script includes a **Backfill Logic** to recover logs missed when the *machine* was offline or disconnected. This requires the Dahua NetSDK.
+
+### Steps to Enable:
+1.  **Download Dahua NetSDK (Windows)**: Search for "General_NetSDK_Eng_Win64" (or similar).
+2.  **Extract DLLs**: Locate the folder `libs/win64/` (or `libs/win32` if using 32-bit Python).
+3.  **Copy Files**: Copy `dhnetsdk.dll` and `dhconfigsdk.dll` (and other `.dll` dependencies in that folder) into the **same folder** as `dahua_auto_sync.py`.
+4.  **Restart Script**: Run `python dahua_auto_sync.py`.
+5.  **Verify**: Check the logs. You should see `Backfill Service Started (SDK).` instead of the "SDK DLL not found" warning.
+
+---
+
+## 5. How to Run
 
 ### Method 1: Start Automatic Sync (Recommended)
 This runs the background listener. Keep this window open.

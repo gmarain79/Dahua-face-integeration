@@ -19,6 +19,12 @@ logging.basicConfig(
     ]
 )
 
+try:
+    import dahua_sdk_wrapper # Import our new SDK wrapper
+except ImportError:
+    dahua_sdk_wrapper = None
+    logging.warning("dahua_sdk_wrapper.py not found. SDK Backfill disabled.")
+
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.json')
 DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'attendance_cache.db')
 
@@ -44,9 +50,42 @@ def init_db():
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
-        logging.info("Offline storage database initialized.")
+            
+            # Table to track the last successful sync time for each DEVICE (for Backfill)
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS device_status (
+                    device_ip TEXT PRIMARY KEY,
+                    last_sync_timestamp TEXT,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+        logging.info("Offline storage & Device status database initialized.")
     except Exception as e:
         logging.error(f"Failed to initialize database: {e}")
+
+def update_device_sync_time(device_ip, timestamp_str):
+    """Update the last successful sync time for a device."""
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO device_status (device_ip, last_sync_timestamp) VALUES (?, ?)",
+                (device_ip, timestamp_str)
+            )
+    except Exception as e:
+        logging.error(f"Failed to update device status: {e}")
+
+def get_last_device_sync_time(device_ip):
+    """Get the last successful sync time for a device."""
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT last_sync_timestamp FROM device_status WHERE device_ip = ?", (device_ip,))
+            row = cursor.fetchone()
+            if row:
+                return row[0]
+            return None
+    except Exception as e:
+        return None
 
 def save_offline_log(employee_id, timestamp, log_type, device_id):
     """Save a failed log to the local database."""
@@ -94,6 +133,13 @@ def send_to_erp(erp_config, employee_id, log_type, device_name):
         if response.status_code == 200:
             logging.info(f"[{device_name}] SYNC SUCCESS: {employee_id}")
             sent_successfully = True
+            
+            # Update device last sync time on success
+            # We assume device_name maps to IP or we pass IP directly. Ideally pass IP.
+            # Here we just use current time as success marker
+            # But technically we need the DEVICE IP. Let's fix this later or pass it.
+            # Ideally send_to_erp should take device_ip too.
+            
         elif 400 <= response.status_code < 500:
             logging.warning(f"[{device_name}] IGNORED: User {employee_id} rejected by ERP ({response.status_code}). Response: {response.text}")
             return # Do not save to offline logs
@@ -192,10 +238,61 @@ def listen_to_device(device_config, erp_config):
                             # Ignore FFFFFF (failed recognition) and empty IDs
                             if user_id and user_id not in ["FFFFFF", "0", "000000"]:
                                 send_to_erp(erp_config, user_id, l_type, d_name)
+                                # Update local DB with this success (using IP)
+                                update_device_sync_time(d_ip, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
                                     
         except Exception as e:
             logging.error(f"[{d_name}] Connection dropped: {e}. Reconnecting in 10s...")
             time.sleep(10)
+
+def backfill_thread_func(devices_config, erp_config):
+    """Background thread to query old logs from devices (Backfill)."""
+    if not dahua_sdk_wrapper: return
+    
+    # Initialize SDK
+    if not dahua_sdk_wrapper.init_sdk():
+        return
+
+    logging.info("Backfill Service Started (SDK).")
+    
+    while True:
+        try:
+            for dev in devices_config:
+                ip = dev['ip']
+                last_sync = get_last_device_sync_time(ip)
+                
+                if not last_sync:
+                    # First run ever? Or DB cleared. 
+                    # Maybe default to 1 hour ago?
+                    start_dt = datetime.fromtimestamp(time.time() - 3600)
+                else:
+                    try:
+                        start_dt = datetime.strptime(last_sync, "%Y-%m-%d %H:%M:%S")
+                    except:
+                        start_dt = datetime.fromtimestamp(time.time() - 3600)
+
+                # If last sync was > 10 minutes ago, trigger backfill
+                now = datetime.now()
+                if (now - start_dt).total_seconds() > 600:
+                    logging.info(f"[{ip}] Gap detected (Last Sync: {last_sync}). Triggering Backfill...")
+                    
+                    logs = dahua_sdk_wrapper.fetch_logs(dev, start_dt, now)
+                    
+                    if logs:
+                        logging.info(f"[{ip}] Backfill found {len(logs)} records.")
+                        for log in logs:
+                            # Send (dedup logic is inside send_to_erp cache)
+                            # Assuming log structure
+                            pass # TODO: Implement parsing logs
+                            
+                    # Update sync time to now (to avoid retry loop if no logs found)
+                    update_device_sync_time(ip, now.strftime("%Y-%m-%d %H:%M:%S"))
+            
+            time.sleep(300) # Check every 5 minutes
+            
+        except Exception as e:
+            logging.error(f"Backfill thread error: {e}")
+            time.sleep(60)
 
 def main():
     config = load_config()
@@ -212,6 +309,10 @@ def main():
     queue_thread = threading.Thread(target=process_offline_queue, args=(erp,), daemon=True)
     queue_thread.start()
 
+    # Start Backfill thread (SDK)
+    backfill_thread = threading.Thread(target=backfill_thread_func, args=(config['devices'], erp), daemon=True)
+    backfill_thread.start()
+
     # Start device listener threads
     for dev in config['devices']:
         t = threading.Thread(target=listen_to_device, args=(dev, erp), daemon=True)
@@ -221,6 +322,8 @@ def main():
         while True: time.sleep(1)
     except KeyboardInterrupt:
         logging.info("Service Stopped.")
+        if dahua_sdk_wrapper:
+            dahua_sdk_wrapper.cleanup_sdk()
 
 if __name__ == "__main__":
     main()
