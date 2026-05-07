@@ -7,17 +7,21 @@ import logging
 import os
 import threading
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
+from logging.handlers import RotatingFileHandler
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler("dahua_sync.log"),
-        logging.StreamHandler()
-    ]
-)
+# Configure logging with rotation (10MB max, 5 backups)
+log_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+log_handler = RotatingFileHandler('dahua_sync.log', maxBytes=10*1024*1024, backupCount=5)
+log_handler.setFormatter(log_formatter)
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+logger.addHandler(log_handler)
+# Also log to console for visibility
+console_handler = logging.StreamHandler()
+console_handler.setFormatter(log_formatter)
+logger.addHandler(console_handler)
 
 try:
     import dahua_sdk_wrapper # Import our new SDK wrapper
@@ -59,9 +63,42 @@ def init_db():
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
+            # Table to track successfully synced logs (to prevent duplicates)
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS synced_logs (
+                    employee_id TEXT,
+                    timestamp TEXT,
+                    log_type TEXT,
+                    PRIMARY KEY (employee_id, timestamp, log_type)
+                )
+            ''')
         logging.info("Offline storage & Device status database initialized.")
     except Exception as e:
         logging.error(f"Failed to initialize database: {e}")
+
+def is_already_synced(employee_id, timestamp, log_type):
+    """Check if this specific log has already been successfully synced."""
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT 1 FROM synced_logs WHERE employee_id = ? AND timestamp = ? AND log_type = ?",
+                (str(employee_id), timestamp, log_type)
+            )
+            return cursor.fetchone() is not None
+    except Exception:
+        return False
+
+def mark_as_synced(employee_id, timestamp, log_type):
+    """Mark a log as successfully synced."""
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO synced_logs (employee_id, timestamp, log_type) VALUES (?, ?, ?)",
+                (str(employee_id), timestamp, log_type)
+            )
+    except Exception as e:
+        logging.error(f"Failed to mark log as synced: {e}")
 
 def update_device_sync_time(device_ip, timestamp_str):
     """Update the last successful sync time for a device."""
@@ -101,13 +138,32 @@ def save_offline_log(employee_id, timestamp, log_type, device_id):
 
 last_sync_cache = {}
 
-def send_to_erp(erp_config, employee_id, log_type, device_name):
+def send_to_erp(erp_config, employee_id, log_type, device_name, override_timestamp=None):
     current_time = time.time()
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     
-    cache_key = f"{employee_id}_{log_type}"
+    # Use the original swipe time if provided (for Backfill), otherwise use current time
+    timestamp = override_timestamp if override_timestamp else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    
+    # Solve the 5-hour shift issue by manually adjusting the hours
+    # This avoids the "offset-aware" 500 error in the ERP
+    hour_offset = erp_config.get('hour_offset', 0)
+    if hour_offset != 0:
+        try:
+            # Try to handle both formats (Dahua uses space, ISO uses T)
+            clean_ts = timestamp.replace('T', ' ').split('.')[0] # Remove fractional seconds if any
+            dt_obj = datetime.strptime(clean_ts, "%Y-%m-%d %H:%M:%S")
+            dt_obj = dt_obj + timedelta(hours=int(hour_offset))
+            timestamp = dt_obj.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception as e:
+            logging.error(f"Time adjustment failed: {e}")
+
+    # 1. Database-backed duplicate check (Precise prevention)
+    if is_already_synced(employee_id, timestamp, log_type):
+        return
+
+    # 2. In-memory debounce (Speed)
+    cache_key = f"{employee_id}_{log_type}_{timestamp}" 
     if cache_key in last_sync_cache:
-        # 30 second debounce to prevent multiple logs for one scan
         if current_time - last_sync_cache[cache_key] < 30:
             return
             
@@ -131,18 +187,23 @@ def send_to_erp(erp_config, employee_id, log_type, device_name):
             timeout=10
         )
         if response.status_code == 200:
-            logging.info(f"[{device_name}] SYNC SUCCESS: {employee_id}")
+            logging.info(f"[{device_name}] SYNC SUCCESS: {employee_id} at {timestamp}")
             sent_successfully = True
-            
-            # Update device last sync time on success
-            # We assume device_name maps to IP or we pass IP directly. Ideally pass IP.
-            # Here we just use current time as success marker
-            # But technically we need the DEVICE IP. Let's fix this later or pass it.
-            # Ideally send_to_erp should take device_ip too.
+            mark_as_synced(employee_id, timestamp, log_type)
             
         elif 400 <= response.status_code < 500:
-            logging.warning(f"[{device_name}] IGNORED: User {employee_id} rejected by ERP ({response.status_code}). Response: {response.text}")
-            return # Do not save to offline logs
+            resp_text = response.text
+            # If ERP says it's a duplicate or can't find employee, we mark as synced 
+            # so we stop wasting requests on this record.
+            if "already has a log with the same timestamp" in resp_text:
+                logging.info(f"[{device_name}] ALREADY REGISTERED: User {employee_id} at {timestamp}")
+            elif "No Employee found" in resp_text:
+                logging.warning(f"[{device_name}] MAPPING ERROR: User {employee_id} not found in ERP. Skipping.")
+            else:
+                logging.warning(f"[{device_name}] IGNORED: User {employee_id} rejected by ERP ({response.status_code}).")
+            
+            mark_as_synced(employee_id, timestamp, log_type)
+            return 
         else:
             logging.error(f"[{device_name}] ERP Error: {response.status_code} - {response.text}")
     except Exception as e:
@@ -170,6 +231,11 @@ def process_offline_queue(erp_config):
                 for row in rows:
                     row_id, emp_id, ts, l_type, dev_id = row
                     
+                    if is_already_synced(emp_id, ts, l_type):
+                        conn.execute("DELETE FROM offline_logs WHERE id = ?", (row_id,))
+                        conn.commit()
+                        continue
+
                     url = f"{erp_config['url'].rstrip('/')}/api/method/hrms.hr.doctype.employee_checkin.employee_checkin.add_log_based_on_employee_field"
                     payload = {
                         "employee_field_value": str(emp_id),
@@ -187,9 +253,18 @@ def process_offline_queue(erp_config):
                         
                         if response.status_code == 200:
                             logging.info(f"[Offline Sync] Successfully pushed saved log: {emp_id} ({ts})")
+                            mark_as_synced(emp_id, ts, l_type)
                             conn.execute("DELETE FROM offline_logs WHERE id = ?", (row_id,))
                             conn.commit()
                         elif 400 <= response.status_code < 500:
+                            resp_text = response.text
+                            if "already has a log with the same timestamp" in resp_text:
+                                logging.info(f"[Offline Sync] Already exists in ERP: {emp_id} ({ts})")
+                                mark_as_synced(emp_id, ts, l_type)
+                                conn.execute("DELETE FROM offline_logs WHERE id = ?", (row_id,))
+                                conn.commit()
+                                continue
+
                             logging.warning(f"[Offline Sync] DROPPED: Saved log for User {emp_id} rejected by ERP ({response.status_code}). Removing from queue.")
                             conn.execute("DELETE FROM offline_logs WHERE id = ?", (row_id,))
                             conn.commit()
@@ -227,19 +302,32 @@ def listen_to_device(device_config, erp_config):
                 
                 logging.info(f"[{d_name}] Connected and Listening for face scans...")
                 
+                buffer = ""
                 for line in r.iter_lines():
                     if line:
                         line_str = line.decode('utf-8', errors='ignore')
+                        buffer += line_str
                         
-                        # Match "UserID" : "8687"
-                        match = re.search(r'"UserID"\s*:\s*"(.*?)"', line_str)
-                        if match:
-                            user_id = match.group(1)
-                            # Ignore FFFFFF (failed recognition) and empty IDs
+                        # Dahua CGI events end with a newline after the data
+                        # We search for UserID and Time in the accumulated buffer
+                        match_user = re.search(r'"UserID"\s*:\s*"(.*?)"', buffer)
+                        match_time = re.search(r'"Time"\s*:\s*"(.*?)"', buffer)
+                        
+                        if match_user and match_time:
+                            user_id = match_user.group(1)
+                            event_time = match_time.group(1)
+                            
+                            # Clean up buffer once we have a match
+                            buffer = ""
+                            
                             if user_id and user_id not in ["FFFFFF", "0", "000000"]:
-                                send_to_erp(erp_config, user_id, l_type, d_name)
-                                # Update local DB with this success (using IP)
-                                update_device_sync_time(d_ip, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                                # We have both ID and Time from the machine now
+                                send_to_erp(erp_config, user_id, l_type, d_name, override_timestamp=event_time)
+                                update_device_sync_time(d_ip, event_time)
+                        
+                        # If buffer gets too large without a match, clear it (safety)
+                        if len(buffer) > 5000:
+                            buffer = ""
                                     
         except Exception as e:
             logging.error(f"[{d_name}] Connection dropped: {e}. Reconnecting in 10s...")
@@ -274,19 +362,21 @@ def backfill_thread_func(devices_config, erp_config):
                 # If last sync was > 10 minutes ago, trigger backfill
                 now = datetime.now()
                 if (now - start_dt).total_seconds() > 600:
-                    logging.info(f"[{ip}] Gap detected (Last Sync: {last_sync}). Triggering Backfill...")
+                    logging.debug(f"[{ip}] Gap detected (Last Sync: {last_sync}). Triggering Backfill...")
                     
                     logs = dahua_sdk_wrapper.fetch_logs(dev, start_dt, now)
                     
-                    if logs:
-                        logging.info(f"[{ip}] Backfill found {len(logs)} records.")
-                        for log in logs:
-                            # Send (dedup logic is inside send_to_erp cache)
-                            # Assuming log structure
-                            pass # TODO: Implement parsing logs
-                            
-                    # Update sync time to now (to avoid retry loop if no logs found)
-                    update_device_sync_time(ip, now.strftime("%Y-%m-%d %H:%M:%S"))
+                    if logs is not None: # ONLY update if login/connection was successful
+                        if logs:
+                            logging.info(f"[{ip}] Backfill process: Sending {len(logs)} logs.")
+                            for log in logs:
+                                send_to_erp(erp_config, log['UserID'], dev['log_type'], dev['name'], override_timestamp=log['Time'])
+                        
+                        # Advance the marker to the end of the search window we just completed.
+                        # This prevents scanning the same period again.
+                        update_device_sync_time(ip, now.strftime("%Y-%m-%d %H:%M:%S"))
+                    else:
+                        logging.warning(f"[{ip}] Backfill skipped (Connection failed).")
             
             time.sleep(300) # Check every 5 minutes
             

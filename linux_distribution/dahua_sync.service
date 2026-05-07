@@ -1,0 +1,15 @@
+[Unit]
+Description=Dahua Attendance Sync Service
+After=network.target
+
+[Service]
+# Replace 'youruser' with your actual linux username
+User=youruser
+WorkingDirectory=/path/to/linux_distribution
+Environment="LD_LIBRARY_PATH=/path/to/linux_distribution/NetSDK/Libs/linux64"
+ExecStart=/path/to/linux_distribution/venv/bin/python /path/to/linux_distribution/dahua_auto_sync.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

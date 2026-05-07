@@ -18,6 +18,7 @@
     "erpnext": {
         "url": "http://103.213.111.121:8678/",
         "api_key": "cb64443e8fc55dc",
-        "api_secret": "d2debc7cb075f84"
+        "api_secret": "d2debc7cb075f84",
+        "hour_offset": 5
     }
 }

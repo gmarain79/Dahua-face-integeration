@@ -4,7 +4,7 @@ git init
 git add .
 git commit -m "Initial Load of Dahua Sync System"
 git branch -M main
-git remote add origin https://github.com/adilziaqureshi/dahua_integration.git
+git remote add origin 
 echo.
 echo Pushing to GitHub...
 git push -u origin main

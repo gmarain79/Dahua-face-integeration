@@ -1,0 +1,24 @@
+{
+    "devices": [
+        {
+            "name": "Entry",
+            "ip": "172.16.16.112",
+            "username": "admin",
+            "password": "Admin@1234",
+            "log_type": "IN"
+        },
+        {
+            "name": "Exit",
+            "ip": "172.16.16.111",
+            "username": "admin",
+            "password": "Admin@1234",
+            "log_type": "OUT"
+        }
+    ],
+    "erpnext": {
+        "url": "http://103.213.111.121:8678/",
+        "api_key": "cb64443e8fc55dc",
+        "api_secret": "d2debc7cb075f84",
+        "hour_offset": 5
+    }
+}
